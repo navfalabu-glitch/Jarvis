@@ -1,0 +1,422 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write project files
+        run: |
+          mkdir -p app app/src/main app/src/main/java/com/jarvis/voice
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Jarvis"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.jarvis.voice"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.jarvis.voice"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  // Debug-signed release so the APK installs directly without a keystore
+                  release {
+                      isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("ai.picovoice:porcupine-android:3.0.2")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.CALL_PHONE"/>
+              <uses-permission android:name="android.permission.READ_CONTACTS"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:label="Jarvis"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".JarvisService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone"/>
+
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/jarvis/voice/MainActivity.kt <<'EOF'
+          package com.jarvis.voice
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.PowerManager
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import android.app.Activity
+
+          class MainActivity : Activity() {
+
+              private lateinit var keyField: EditText
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "Jarvis"
+                      textSize = 32f
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Picovoice AccessKey (console.picovoice.ai, free). Oru thadava mattum paste pannunga."
+                      setPadding(0, pad / 2, 0, pad / 2)
+                  })
+
+                  keyField = EditText(this).apply {
+                      hint = "AccessKey"
+                      inputType = InputType.TYPE_CLASS_TEXT
+                      setText(prefs.getString("key", ""))
+                  }
+                  root.addView(keyField)
+
+                  root.addView(Button(this).apply {
+                      text = "Start Jarvis"
+                      setOnClickListener {
+                          val key = keyField.text.toString().trim()
+                          if (key.isEmpty()) {
+                              Toast.makeText(context, "AccessKey paste pannunga", Toast.LENGTH_SHORT).show()
+                          } else {
+                              prefs.edit().putString("key", key).apply()
+                              askPermissions()
+                          }
+                      }
+                  })
+
+                  root.addView(TextView(this).apply {
+                      text = "Start pannita \"Jarvis\" nu sollunga, beep ketta \"call dad\" nu sollunga. " +
+                          "Contacts la irukkura per ah sollanum (Dad, Wife...)."
+                      setPadding(0, pad, 0, 0)
+                  })
+
+                  setContentView(root)
+              }
+
+              private fun askPermissions() {
+                  val needed = mutableListOf(
+                      Manifest.permission.RECORD_AUDIO,
+                      Manifest.permission.CALL_PHONE,
+                      Manifest.permission.READ_CONTACTS
+                  )
+                  if (Build.VERSION.SDK_INT >= 33) needed.add(Manifest.permission.POST_NOTIFICATIONS)
+
+                  val missing = needed.filter {
+                      checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+                  }
+                  if (missing.isEmpty()) proceed() else requestPermissions(missing.toTypedArray(), 1)
+              }
+
+              override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+                  super.onRequestPermissionsResult(code, perms, res)
+                  val coreGranted = listOf(
+                      Manifest.permission.RECORD_AUDIO,
+                      Manifest.permission.CALL_PHONE,
+                      Manifest.permission.READ_CONTACTS
+                  ).all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+                  if (coreGranted) proceed()
+                  else Toast.makeText(this, "Mic, Phone, Contacts permission venum", Toast.LENGTH_LONG).show()
+              }
+
+              private fun proceed() {
+                  startForegroundService(Intent(this, JarvisService::class.java))
+                  Toast.makeText(this, "Jarvis listening", Toast.LENGTH_SHORT).show()
+
+                  // Ask to be exempt from battery optimisation so it keeps running with screen locked
+                  val pm = getSystemService(PowerManager::class.java)
+                  if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                      try {
+                          startActivity(
+                              Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                                  .setData(Uri.parse("package:$packageName"))
+                          )
+                      } catch (_: Exception) { }
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/jarvis/voice/JarvisService.kt <<'EOF'
+          package com.jarvis.voice
+
+          import android.annotation.SuppressLint
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioManager
+          import android.media.ToneGenerator
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.ContactsContract
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.telecom.TelecomManager
+          import ai.picovoice.porcupine.Porcupine
+          import ai.picovoice.porcupine.PorcupineManager
+
+          class JarvisService : Service() {
+
+              private var porcupine: PorcupineManager? = null
+              private val main = Handler(Looper.getMainLooper())
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val notification = Notification.Builder(this, "jarvis")
+                      .setContentTitle("Jarvis listening")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setOngoing(true)
+                      .build()
+                  startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+
+                  if (porcupine == null) {
+                      val key = getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+                          .getString("key", "") ?: ""
+                      try {
+                          porcupine = PorcupineManager.Builder()
+                              .setAccessKey(key)
+                              .setKeyword(Porcupine.BuiltInKeyword.JARVIS)
+                              .build(applicationContext) { _ -> onWake() }
+                          porcupine?.start()
+                      } catch (e: Exception) {
+                          stopSelf()
+                      }
+                  }
+                  return START_STICKY
+              }
+
+              private fun onWake() {
+                  main.post {
+                      try { porcupine?.stop() } catch (_: Exception) { }
+                      try { ToneGenerator(AudioManager.STREAM_MUSIC, 80).startTone(ToneGenerator.TONE_PROP_BEEP) }
+                      catch (_: Exception) { }
+                      // small delay so the beep is not picked up by the recogniser
+                      main.postDelayed({ listenForCommand() }, 400)
+                  }
+              }
+
+              private fun resume() {
+                  try { porcupine?.start() } catch (_: Exception) { }
+              }
+
+              private fun listenForCommand() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) { resume(); return }
+                  val sr = SpeechRecognizer.createSpeechRecognizer(this)
+                  var done = false
+                  fun finish() {
+                      if (done) return
+                      done = true
+                      try { sr.destroy() } catch (_: Exception) { }
+                      resume()
+                  }
+
+                  sr.setRecognitionListener(object : RecognitionListener {
+                      override fun onResults(results: Bundle?) {
+                          val text = results
+                              ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                              ?.firstOrNull()?.lowercase()?.trim() ?: ""
+                          handle(text)
+                          finish()
+                      }
+                      override fun onError(error: Int) = finish()
+                      override fun onReadyForSpeech(p: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(v: Float) {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(b: Bundle?) {}
+                      override fun onEvent(t: Int, b: Bundle?) {}
+                  })
+
+                  sr.startListening(
+                      Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                  )
+                  // safety timeout so the wake-word listener always comes back
+                  main.postDelayed({ finish() }, 8000)
+              }
+
+              private fun handle(text: String) {
+                  if (!text.startsWith("call ")) return
+                  val name = text.removePrefix("call ").trim()
+                  if (name.isEmpty()) return
+                  findNumber(name)?.let { placeCall(it) }
+              }
+
+              private fun findNumber(name: String): String? {
+                  return try {
+                      contentResolver.query(
+                          ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                          arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                          "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                          arrayOf("%$name%"),
+                          null
+                      )?.use { if (it.moveToFirst()) it.getString(0) else null }
+                  } catch (_: SecurityException) { null }
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun placeCall(number: String) {
+                  try {
+                      getSystemService(TelecomManager::class.java)
+                          .placeCall(Uri.fromParts("tel", number, null), Bundle())
+                  } catch (_: Exception) { }
+              }
+
+              override fun onDestroy() {
+                  try { porcupine?.stop(); porcupine?.delete() } catch (_: Exception) { }
+                  porcupine = null
+                  super.onDestroy()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/jarvis/voice/BootReceiver.kt <<'EOF'
+          package com.jarvis.voice
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          // Tries to restart Jarvis after reboot. Android 15+ blocks microphone services
+          // from starting at boot, so if this fails just open the app once.
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+                      try {
+                          context.startForegroundService(Intent(context, JarvisService::class.java))
+                      } catch (_: Exception) { }
+                  }
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleRelease --no-daemon
+      - run: cp app/build/outputs/apk/release/app-release.apk Jarvis.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          files: Jarvis.apk
